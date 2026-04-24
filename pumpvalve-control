@@ -1,0 +1,291 @@
+esphome:
+  name: pompkleppen
+  friendly_name: pompkleppen
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "xxxxx"
+
+ota:
+  - platform: esphome
+    password: "xxxxx"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Pompkleppen Fallback Hotspot"
+    password: "xxxxx"
+
+globals:
+  - id: system_state
+    type: int
+    restore_value: no
+    initial_value: '0'  # 0 = IDLE
+
+  - id: autofill_enabled
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: up_too_full_since
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+
+  - id: under_too_full_since
+    type: unsigned long
+    restore_value: no 
+    initial_value: '0'
+
+  - id: min_distance_threshold
+    type: float
+    restore_value: yes
+    initial_value: '25.0'
+
+  - id: max_distance_threshold
+    type: float
+    restore_value: yes
+    initial_value: '85.0'
+    
+  - id: last_distance_sensor_under
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+
+# IN_PUT_on_IBC_off
+# OUT GARDEN on IBC off
+output:
+  - platform: gpio
+    pin: GPIO23
+    id: led
+  - platform: gpio
+    pin: GPIO32
+    id: relay_power_output
+  - platform: gpio
+    pin: GPIO33
+    id: relay_power_input
+  - platform: gpio
+    pin: GPIO25
+    id: pin_water_output
+  - platform: gpio
+    pin: GPIO26
+    id: pin_water_input
+
+switch:
+  - platform: template
+    name: "Autofill"
+    id: autofill_switch
+    lambda: |-
+      return id(autofill_enabled);
+    turn_on_action:
+      - lambda: |-
+          id(autofill_enabled) = true;
+    turn_off_action:
+      - lambda: |-
+          id(autofill_enabled) = false;
+  - platform: output
+    id: output_relay_power
+    name: "power output valve"
+    output: relay_power_output
+  - platform: output
+    id: input_relay_power
+    name: "power input valve"
+    output: relay_power_input
+  - platform: output
+    id: water_output
+    name: "output valve open-close"
+    output: pin_water_output
+  - platform: output
+    id: water_input
+    name: "input valve open-close"
+    output: pin_water_input
+
+script:
+  - id: use_direct_well
+    then: 
+      - switch.turn_on: input_relay_power
+      - switch.turn_on: output_relay_power
+      - switch.turn_on: water_input #put
+      - switch.turn_on: water_output #garden
+  - id: power_down
+    then: 
+      - switch.turn_on: water_input #put
+      - switch.turn_on: water_output #garden
+      - delay: 10 seconds
+      - switch.turn_off: input_relay_power
+      - switch.turn_off: output_relay_power
+  - id: use_ibc
+    then: 
+      - switch.turn_on: input_relay_power
+      - switch.turn_on: output_relay_power
+      - switch.turn_off: water_input #put
+      - switch.turn_on: water_output #garden
+  - id: fill_ibc
+    then: 
+      - switch.turn_on: input_relay_power
+      - switch.turn_on: output_relay_power
+      - switch.turn_on: water_input #put
+      - switch.turn_off: water_output #garden
+
+binary_sensor:
+  - platform: gpio
+    name: "Use well direct"
+    id: use_well_button
+    pin:
+      number: GPIO18
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      then:
+        - script.execute: use_direct_well
+    internal: True
+    filters:
+      - delayed_on: 200ms
+      - delayed_off: 200ms
+      
+  - platform: gpio
+    name: "Power down"
+    id: button2
+    pin:
+      number: GPIO17
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      then:
+        - script.execute: power_down
+    internal: True
+    filters:
+      - delayed_on: 200ms
+      - delayed_off: 200ms
+      
+  - platform: gpio
+    name: "Use IBC"
+    id: button3
+    pin:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      then:
+        - script.execute: use_ibc
+    internal: True
+    filters:
+      - delayed_on: 200ms
+      - delayed_off: 200ms
+  - platform: gpio
+    name: "Fill IBC"
+    id: button4
+    pin:
+      number: GPIO2
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      then:
+        - script.execute: fill_ibc
+    internal: True
+    filters:
+      - delayed_on: 200ms
+      - delayed_off: 200ms
+sensor:
+  - platform: ultrasonic
+    trigger_pin: GPIO21
+    echo_pin: GPIO19
+    name: "Water Distance Up"
+    id: water_distance_2
+    unit_of_measurement: cm
+    update_interval: 1s
+    pulse_time: 50us
+    timeout: 6.0m
+    filters:
+      - or:
+          - filter_out: NAN
+          - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
+    on_value:
+      then:
+        - lambda: |-
+            if (id(autofill_enabled) == true) {
+              float distance_up = x * 100;
+              float min_threshold = id(min_distance_threshold);
+              float max_threshold = id(max_distance_threshold);
+
+              int now = millis();
+
+              // TOO FULL CONDITION
+              if (distance_under < min_threshold || distance_up < min_threshold) {
+
+                // first time detected
+                if (id(up_too_full_since) == 0) {
+                  id(up_too_full_since) = now;
+                  ESP_LOGI("main", "Too full detected, starting timer...");
+                }
+
+                // check if delay passed (e.g. 10 seconds)
+                if (now - id(up_too_full_since) > 10000) {
+                  ESP_LOGI("state", "→ UP_TOO_FULL_ACTIVE");
+                  id(use_direct_well).execute();
+                }
+              } else {
+                // reset timer if condition no longer true
+                id(up_too_full_since) = 0;
+              }
+            }
+            
+  - platform: ultrasonic
+    trigger_pin: GPIO14
+    echo_pin: GPIO13
+    name: "Water Distance Under"
+    id: water_distance_under
+    unit_of_measurement: cm
+    update_interval: 1s
+    pulse_time: 50us
+    timeout: 6.0m
+    filters:
+      - or:
+          - filter_out: NAN
+          - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
+    on_value:
+      then:
+        - lambda: |-
+            id(last_distance_sensor_under) = x * 100;
+            float distance_under = id(last_distance_sensor_under);
+            float min_threshold = id(min_distance_threshold);
+            int now = millis();
+            
+            if (distance_under < min_threshold) {
+              if (id(under_too_full_since) == 0) {
+                  id(under_too_full_since) = now;
+                }
+
+                // check if delay passed (e.g. 10 seconds)
+                if (now - id(under_too_full_since) > 10000) {
+                  ESP_LOGI("state", "→ UNDER_TOO_FULL_ACTIVE");
+                  id(use_direct_well).execute();
+                }
+            } else {
+              // reset timer if condition no longer true
+              id(under_too_full_since) = 0;
+            }
+
+
+interval:
+  - interval: 1000ms
+    then:
+      - output.turn_on: led
+      - delay: 500ms
+      - output.turn_off: led
