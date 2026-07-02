@@ -39,11 +39,6 @@ globals:
     restore_value: no
     initial_value: 'false'
 
-  - id: up_too_full_since
-    type: unsigned long
-    restore_value: no
-    initial_value: '0'
-
   - id: under_too_full_since
     type: unsigned long
     restore_value: no 
@@ -58,36 +53,21 @@ globals:
     type: float
     restore_value: yes
     initial_value: '85.0'
-    
-  - id: last_distance_sensor_under
-    type: float
-    restore_value: no
-    initial_value: '0.0'
-
-  - id: last_distance_sensor_up
-    type: float
-    restore_value: no
-    initial_value: '0.0'
 
   - id: fill_stop_threshold
     type: float
     restore_value: yes
     initial_value: '55.0'  # Stop filling when bottom distance > 55cm (40cm left to fill)
 
-  - id: fill_resume_up_threshold
-    type: float
-    restore_value: yes
-    initial_value: '30.0'  # Resume filling when top empties to 30cm
-
-  - id: top_max_reached_since
-    type: unsigned long
-    restore_value: no
-    initial_value: '0'  # 30-minute timeout for top at max
-
   - id: last_executed_mode
     type: int
     restore_value: no
     initial_value: '-1'  # Track last state to prevent repetitive execution
+
+  - id: master_bottom_distance
+    type: float
+    restore_value: no
+    initial_value: '0.0'
 
 # IN_PUT_on_IBC_off
 # OUT GARDEN on IBC off
@@ -239,6 +219,7 @@ binary_sensor:
     filters:
       - delayed_on: 200ms
       - delayed_off: 200ms
+
   - platform: gpio
     name: "Fill IBC"
     id: button4
@@ -254,83 +235,61 @@ binary_sensor:
     filters:
       - delayed_on: 200ms
       - delayed_off: 200ms
+
 sensor:
-  - platform: ultrasonic
-    trigger_pin: GPIO21
-    echo_pin: GPIO19
-    name: "Water Distance Up"
-    id: water_distance_2
-    unit_of_measurement: cm
-    update_interval: 1s
-    pulse_time: 50us
-    timeout: 6.0m
-    filters:
-      - or:
-          - filter_out: NAN
-          - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
-    on_value:
-      then:
-        - lambda: |-
-            id(last_distance_sensor_up) = x * 100;
-            float distance_up = id(last_distance_sensor_up);
-            float min_threshold = id(min_distance_threshold);
-            int now = millis();
-            unsigned long elapsed_ms = 0;
-
-            if (id(autofill_enabled) == false) {
-              // Autofill disabled - always use direct well
-              if (id(system_state) != 1) {
-                id(use_direct_well).execute();
-              }
-            } else {
-              // Autofill enabled
-              // TOO FULL CONDITION - use IBC instead of pumping to it + 30-minute timeout
-              if (distance_up < min_threshold) {
-                if (id(up_too_full_since) == 0) {
-                  // First time detected
-                  id(up_too_full_since) = now;
-                  id(top_max_reached_since) = now;
-                  ESP_LOGI("main", "[TOP] Too full (%.1f < %.1f). Starting 30-min timeout.", distance_up, min_threshold);
-                  id(use_ibc).execute();
-                } else {
-                  // Check if 30 minutes have passed since top reached max
-                  elapsed_ms = now - id(top_max_reached_since);
-                  if (elapsed_ms >= 1800000) {  // 30 minutes = 1800000 ms
-                    ESP_LOGI("main", "[TOP] 30-minute timeout reached. Forcing re-evaluation - switching to use_direct_well.");
-                    id(top_max_reached_since) = now;  // Reset timer
-                    id(use_direct_well).execute();  // Actionable: force evaluation
-                  }
-                }
-              } else {
-                // reset timers if condition no longer true
-                id(up_too_full_since) = 0;
-                id(top_max_reached_since) = 0;
-              }
-            }
-
   - platform: ultrasonic
     trigger_pin: GPIO14
     echo_pin: GPIO13
-    name: "Water Distance Under"
-    id: water_distance_under
+    name: "Water Distance Bottom Primary"
+    id: water_distance_primary
     unit_of_measurement: cm
     update_interval: 1s
     pulse_time: 50us
     timeout: 6.0m
     filters:
-      - or:
-          - filter_out: NAN
-          - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
+      - filter_out: NAN
+      - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
+
+  - platform: ultrasonic
+    trigger_pin: GPIO21
+    echo_pin: GPIO19
+    name: "Water Distance Bottom Backup"
+    id: water_distance_backup
+    unit_of_measurement: cm
+    update_interval: 1s
+    pulse_time: 50us
+    timeout: 6.0m
+    filters:
+      - filter_out: NAN
+      - lambda: if (x < 0.25 || x > 6.0) return {}; else return x * 100;
+
+  - platform: template
+    name: "Master Bottom Distance"
+    id: master_bottom_distance_sensor
+    unit_of_measurement: cm
+    update_interval: 1s
+    lambda: |-
+      // If primary sensor has valid data, use it
+      if (!isnan(id(water_distance_primary).state)) {
+        return id(water_distance_primary).state;
+      } 
+      // If primary is failed/NAN, switch to backup sensor
+      else if (!isnan(id(water_distance_backup).state)) {
+        ESP_LOGW("main", "Primary bottom sensor reading invalid! Falling back to backup sensor.");
+        return id(water_distance_backup).state;
+      } 
+      // If both are down, return nothing
+      else {
+        return {}; 
+      }
     on_value:
       then:
         - lambda: |-
-            id(last_distance_sensor_under) = x * 100;
-            float distance_under = id(last_distance_sensor_under);
-            float distance_up = id(last_distance_sensor_up);
+            id(master_bottom_distance) = x;
+            float distance_under = id(master_bottom_distance);
             float min_threshold = id(min_distance_threshold);
             float max_threshold = id(max_distance_threshold);
             float fill_stop_thresh = id(fill_stop_threshold);
-            float fill_resume_thresh = id(fill_resume_up_threshold);
             int now = millis();
             int target_mode = -1;
             
@@ -338,7 +297,7 @@ sensor:
               // Autofill disabled - always use direct well
               target_mode = 1;
             } else {
-              // Autofill enabled - determine target mode
+              // Autofill enabled - determine target mode based purely on bottom tank
               if (distance_under < min_threshold) {
                 // TOO FULL: Switch to use_ibc
                 target_mode = 2;
@@ -348,46 +307,10 @@ sensor:
                 }
               } 
               else if (distance_under >= fill_stop_thresh && distance_under <= max_threshold) {
-                // NORMAL RANGE (55-85cm): Fill IBC only if top has space
-                if (distance_up > fill_resume_thresh) {
-                  // Top has emptied enough - can safely fill
-                  target_mode = 3;
-                  if (id(under_too_full_since) != 0) {
-                    ESP_LOGI("main", "[BOTTOM] Distance OK (%.1f cm), top emptied to (%.1f cm) - FILL_IBC", distance_under, distance_up);
-                  }
-                } else {
-                  // Top hasn't emptied - use IBC to empty containers
-                  target_mode = 2;
-                  if (id(under_too_full_since) != 0) {
-                    ESP_LOGI("main", "[BOTTOM] Distance OK but top full (%.1f < %.1f) - USE_IBC", distance_up, fill_resume_thresh);
-                  }
-                }
+                // NORMAL RANGE: Keep filling the IBC
+                target_mode = 3;
               }
               else if (distance_under > max_threshold) {
                 // TOO EMPTY: Must fill IBC
                 target_mode = 3;
-                ESP_LOGI("main", "[BOTTOM] Too empty (%.1f > %.1f) - FILL_IBC", distance_under, max_threshold);
-              }
-              
-              // Reset timer if no longer in too-full state
-              if (distance_under >= min_threshold) {
-                id(under_too_full_since) = 0;
-              }
-            }
-            
-            // Execute mode only if different from current state (prevents repetitive execution)
-            if (target_mode != id(system_state)) {
-              switch(target_mode) {
-                case 1: id(use_direct_well).execute(); break;
-                case 2: id(use_ibc).execute(); break;
-                case 3: id(fill_ibc).execute(); break;
-              }
-            }
-
-
-interval:
-  - interval: 1000ms
-    then:
-      - output.turn_on: led
-      - delay: 500ms
-      - output.turn_off: led
+                ESP_LOGI("main", "[BOTTOM] Too empty (%.1
